@@ -574,6 +574,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
     }
 
+    @Published var pressAgainToSendEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(pressAgainToSendEnabled, forKey: PressAgainToSendPreference.storageKey)
+            if !pressAgainToSendEnabled { endPressAgainToSend() }
+        }
+    }
+
     @Published var isPressEnterVoiceCommandEnabled: Bool {
         didSet {
             UserDefaults.standard.set(isPressEnterVoiceCommandEnabled, forKey: pressEnterVoiceCommandStorageKey)
@@ -717,6 +724,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var automaticTerminationDisabled = false
     private var activeAudioInterruption: ActiveAudioInterruption?
     private var pendingOverlayDismissToken: UUID?
+    private var pressAgainToSend = PressAgainToSend()
+    private var pressAgainToSendTarget: AppTextInsertionTarget?
+    private var pressAgainToSendInputMonitor: Any?
+    private var pressAgainToSendAppSwitchCancellable: AnyCancellable?
+    private var pressAgainToSendWorkItem: DispatchWorkItem?
     private var shouldMonitorHotkeys = false
     private var isCapturingShortcut = false
     private var isAwaitingMicrophonePermission = false
@@ -897,6 +909,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         self.realtimeStreamingModel = realtimeStreamingModel
         self.dictationAudioInterruptionEnabled = dictationAudioInterruptionEnabled
         self.isPressEnterVoiceCommandEnabled = isPressEnterVoiceCommandEnabled
+        self.pressAgainToSendEnabled = PressAgainToSendPreference.load(from: .standard)
         self.alertSoundsEnabled = alertSoundsEnabled
         self.soundVolume = soundVolume
         self.voiceMacros = initialMacros
@@ -1939,8 +1952,21 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     private func handleShortcutEvent(_ event: ShortcutEvent) {
         if event == .copyAgainTriggered {
+            endPressAgainToSend()
             copyLastTranscriptToPasteboard()
             return
+        }
+
+        if !isTranscribing {
+            switch pressAgainToSend.handle(event, now: ProcessInfo.processInfo.systemUptime) {
+            case .send:
+                sendInsertedTranscript()
+                return
+            case .ignore:
+                return
+            case .notHandled:
+                break
+            }
         }
 
         guard let action = shortcutSessionController.handle(
@@ -1952,6 +1978,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
 
         performShortcutAction(action)
+        if action == .stop, isTranscribing, pressAgainToSendEnabled {
+            pressAgainToSend.recordingStopped(by: event)
+        }
     }
 
     private func performShortcutAction(_ action: DictationShortcutAction) {
@@ -2028,6 +2057,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     func toggleRecording() {
         os_log(.info, log: recordingLog, "toggleRecording() called, isRecording=%{public}d", isRecording)
         cancelPendingShortcutStart()
+        endPressAgainToSend()
         if isRecording {
             stopAndTranscribe()
         } else {
@@ -2890,6 +2920,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     private func stopAndTranscribe() {
+        endPressAgainToSend()
         cancelPendingShortcutStart()
         cancelRecordingInitializationTimer()
         shortcutSessionController.reset()
@@ -3105,6 +3136,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                 }
                             }
 
+                            if !shouldPressEnterAfterPaste {
+                                self.pressAgainToSend.insertionStarted(now: ProcessInfo.processInfo.systemUptime)
+                            }
                             self.insertTranscriptWhenShortcutReleased(
                                 trimmedFinalTranscript, target: textInsertionTarget,
                                 shouldPressEnter: shouldPressEnterAfterPaste,
@@ -3584,6 +3618,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     self.pressEnterAfterPaste { self.restoreClipboardIfNeeded(pendingRestore) }
                 } else {
                     self.restoreClipboardIfNeeded(pendingRestore)
+                    self.offerPressAgainToSend(target: nil)
                 }
             }
             return
@@ -3629,6 +3664,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     self.pressEnterAfterPaste(target: target) { self.restoreClipboardIfNeeded(pendingRestore) }
                 } else {
                     self.restoreClipboardIfNeeded(pendingRestore)
+                    self.offerPressAgainToSend(target: target)
                 }
                 return
             }
@@ -3644,7 +3680,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
                         self.restoreClipboardIfNeeded(pendingRestore)
                     }
                     finish("Inserted in original field")
-                    if shouldPressEnter { self.pressEnterAfterPaste(target: target) }
+                    if shouldPressEnter {
+                        self.pressEnterAfterPaste(target: target)
+                    } else {
+                        self.offerPressAgainToSend(target: target)
+                    }
                 case .notInserted:
                     var pendingRestore: PendingClipboardRestore?
                     self.performAtTarget(target, action: {
@@ -3671,6 +3711,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                             self.pressEnterAfterPaste(target: target) { self.restoreClipboardIfNeeded(pendingRestore) }
                         } else {
                             self.restoreClipboardIfNeeded(pendingRestore)
+                            self.offerPressAgainToSend(target: target)
                         }
                     }
                 case .unverified:
@@ -3681,6 +3722,87 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// Waits for the stopping shortcut to be pressed again. Typing, clicking, or leaving the app ends the wait.
+    private func offerPressAgainToSend(target: AppTextInsertionTarget?) {
+        switch pressAgainToSend.inserted(now: ProcessInfo.processInfo.systemUptime) {
+        case .notHandled:
+            return
+        case .send:
+            pressAgainToSendTarget = target
+            schedulePressAgainToSend(after: pressEnterAfterPasteDelay) { $0.sendInsertedTranscript() }
+            return
+        case .ignore:
+            break
+        }
+        guard !isRecording, pendingShortcutStartMode == nil else {
+            endPressAgainToSend()
+            return
+        }
+
+        pressAgainToSendTarget = target
+        // A failure marker or update reminder keeps the overlay; the shortcut still sends.
+        if pendingOverlayDismissToken == nil { overlayManager.showPressAgainToSend() }
+
+        pressAgainToSendInputMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            // The app's own Cmd-V reaches this monitor too.
+            guard event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else { return }
+            self?.endPressAgainToSend()
+        }
+        // Inserting into a captured target can restore the previous app shortly afterward.
+        let watchesAppSwitchesFrom = ProcessInfo.processInfo.systemUptime + (target == nil ? 0 : 1)
+        pressAgainToSendAppSwitchCancellable = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .filter { _ in ProcessInfo.processInfo.systemUptime >= watchesAppSwitchesFrom }
+            .sink { [weak self] _ in self?.endPressAgainToSend() }
+        schedulePressAgainToSend(after: PressAgainToSend.window) { $0.endPressAgainToSend() }
+    }
+
+    private func schedulePressAgainToSend(after delay: TimeInterval, action: @escaping (AppState) -> Void) {
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            action(self)
+        }
+        pressAgainToSendWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func sendInsertedTranscript() {
+        let target = pressAgainToSendTarget
+        stopWaitingForPressAgainToSend()
+        // Fn can start Hold to Talk just before Command completes the chord; discard that recording.
+        if isRecording || pendingShortcutStartMode != nil {
+            activeRecordingTriggerMode = .toggle
+            cancelToggleShortcutSession()
+        }
+        if let target {
+            textInsertionTargetID = target.identifier
+            pressEnterWhenShortcutReleased(target: target)
+            return
+        }
+        let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        performAfterShortcutReleased { [weak self] in
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app else { return }
+            self?.pressEnter()
+        }
+    }
+
+    private func endPressAgainToSend() {
+        pressAgainToSend.cancel()
+        stopWaitingForPressAgainToSend()
+    }
+
+    private func stopWaitingForPressAgainToSend() {
+        if let pressAgainToSendInputMonitor { NSEvent.removeMonitor(pressAgainToSendInputMonitor) }
+        pressAgainToSendInputMonitor = nil
+        pressAgainToSendAppSwitchCancellable = nil
+        pressAgainToSendWorkItem?.cancel()
+        pressAgainToSendWorkItem = nil
+        pressAgainToSendTarget = nil
+        overlayManager.hidePressAgainToSend()
     }
 
     /// Activates a current target only while input and destination focus still belong to this attempt.

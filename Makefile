@@ -48,6 +48,7 @@ TEST_PRODUCTION_SOURCES = \
 	Sources/UpdateManager.swift \
 	Sources/WaveformAmplitude.swift \
 	Sources/ShortcutCore/DictationShortcutSessionController.swift \
+	Sources/ShortcutCore/PressAgainToSend.swift \
 	Sources/ShortcutCore/ShortcutMatcher.swift \
 	Sources/ShortcutCore/ShortcutModels.swift
 TEST_SOURCES = $(shell find Tests -name '*.swift' -type f | LC_ALL=C sort)

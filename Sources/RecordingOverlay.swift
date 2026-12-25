@@ -21,6 +21,7 @@ enum OverlayPhase {
     case transcribing
     case feedback
     case updateAvailable
+    case pressAgainToSend
 }
 
 // MARK: - NSScreen Helpers
@@ -253,6 +254,22 @@ final class RecordingOverlayManager {
         }
     }
 
+    func showPressAgainToSend() {
+        DispatchQueue.main.async {
+            self.lockedOverlayWidth = nil
+            self.overlayState.phase = .pressAgainToSend
+            self.showOverlayPanel(animatedResize: true)
+        }
+    }
+
+    /// Leaves the overlay alone when something newer has replaced the prompt.
+    func hidePressAgainToSend() {
+        DispatchQueue.main.async {
+            guard self.overlayState.phase == .pressAgainToSend else { return }
+            self.dismissAll()
+        }
+    }
+
     func dismiss() {
         DispatchQueue.main.async {
             self.dismissAll()
@@ -371,7 +388,7 @@ final class RecordingOverlayManager {
             return true
         case .feedback:
             return overlayState.errorMessage?.isEmpty ?? true
-        case .updateAvailable:
+        case .updateAvailable, .pressAgainToSend:
             return false
         }
     }
@@ -402,8 +419,8 @@ final class RecordingOverlayManager {
 
         let width = overlayWidth
         let useCompact = (UserDefaults.standard.object(forKey: "use_compact_overlay") as? Bool) ?? true
-        let forceDropDownPill = overlayState.phase == .feedback
-            && !(overlayState.errorMessage?.isEmpty ?? true)
+        let forceDropDownPill = overlayState.phase == .pressAgainToSend
+            || (overlayState.phase == .feedback && !(overlayState.errorMessage?.isEmpty ?? true))
         // Compact mode: overlay sits flush with the menu bar on every display.
         // notchOverlap equals the menu-bar height on non-notched screens too,
         // so zero protrusion is universal — not notch-only. The legacy
@@ -439,6 +456,10 @@ final class RecordingOverlayManager {
             }()
             guard screenHasNotch else { return feedbackWidth }
             return max(notchWidth, feedbackWidth)
+        }
+
+        if overlayState.phase == .pressAgainToSend {
+            return max(notchWidth, 180)
         }
 
         if overlayState.phase == .updateAvailable {
@@ -974,6 +995,8 @@ struct RecordingOverlayView: View {
                 FailureIndicatorView()
             } else if state.phase == .updateAvailable {
                 UpdateAvailableOverlayView(onPress: onUpdateOverlayPressed)
+            } else if state.phase == .pressAgainToSend {
+                PressAgainToSendOverlayView()
             } else {
                 ZStack {
                     Group {
@@ -1103,6 +1126,21 @@ struct ErrorOverlayView: View {
                 .truncationMode(.tail)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+}
+
+struct PressAgainToSendOverlayView: View {
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "paperplane.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color(red: 0.30, green: 0.80, blue: 0.75))
+            Text("Press again to send")
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

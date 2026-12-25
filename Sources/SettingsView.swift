@@ -1342,6 +1342,15 @@ struct GeneralSettingsView: View {
             Divider()
                 .padding(.vertical, 2)
 
+            Toggle("Press the shortcut again to send", isOn: $appState.pressAgainToSendEnabled)
+
+            Text("Start, stop, and send with the same shortcut. After you stop a Tap to Toggle or locked recording, press that shortcut again within 4 seconds to press Return. Typing, clicking, or switching apps cancels it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Divider()
+                .padding(.vertical, 2)
+
             Toggle("Say \"press enter\" to submit after paste", isOn: $appState.isPressEnterVoiceCommandEnabled)
 
             Text("When the transcription ends with \"press enter\", \(AppName.displayName) removes those words before cleanup, pastes the remaining transcript, then presses Return.")

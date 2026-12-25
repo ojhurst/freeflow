@@ -33,6 +33,27 @@ enum AppTextInsertionDispatchTests {
         testFocusedUnsupportedUnreadableTargetSkipsEnter()
         testDelayedEnterCancelsForNewSession()
         testDisabledOriginalFieldUsesCurrentFieldPaste()
+        testPressAgainToSendIsOfferedOnlyAfterInsertion()
+    }
+
+    private static func testPressAgainToSendIsOfferedOnlyAfterInsertion() {
+        for useOriginalField in [false, true] {
+            for shouldPressEnter in [false, true] {
+                let fixture = makeFixture(focused: true)
+                fixture.state.testDispatchInsertion(
+                    "dictation", target: fixture.target,
+                    shouldPressEnter: shouldPressEnter, useOriginalField: useOriginalField
+                )
+                TestDispatchQueue.runAll()
+                TestSupport.expectEqual(fixture.state.pressAgainToSendOffers, shouldPressEnter ? 0 : 1)
+            }
+        }
+
+        let edited = makeFixture(focused: true)
+        edited.target.value = "captured text edited"
+        edited.state.testDispatchInsertion("dictation", target: edited.target, shouldPressEnter: false, useOriginalField: true)
+        TestDispatchQueue.runAll()
+        TestSupport.expectEqual(edited.state.pressAgainToSendOffers, 0)
     }
 
     private static func testAccessibilityPreparationRequiresEnabledMonitoringAndPermission() {
@@ -612,7 +633,10 @@ final class TestInsertionState {
     var clipboardRestoreCount = 0
     var pasteCalls: [pid_t?] = []
     var enterCalls: [pid_t?] = []
+    var pressAgainToSendOffers = 0
     var afterClipboardWrite: (() -> Void)?
+
+    func offerPressAgainToSend(target: TestInsertionTarget?) { pressAgainToSendOffers += 1 }
 
     func accessibilityElement(from application: TestApplication, attribute: String) -> TestAXElement? {
         switch attribute {
